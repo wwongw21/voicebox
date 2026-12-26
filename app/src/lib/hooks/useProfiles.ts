@@ -1,12 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '@/lib/api/client';
 import type { VoiceProfileCreate } from '@/lib/api/types';
+import { toFileNameSlug } from '@/lib/utils/fileName';
 import { usePlatform } from '@/platform/PlatformContext';
 
 export function useProfiles() {
   return useQuery({
     queryKey: ['profiles'],
     queryFn: () => apiClient.listProfiles(),
+    // Agents, MCP clients and the API can add voices while the app is open.
+    refetchOnWindowFocus: 'always',
   });
 }
 
@@ -51,6 +54,10 @@ export function useDeleteProfile() {
     mutationFn: (profileId: string) => apiClient.deleteProfile(profileId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['profiles'] });
+      // Deleting a profile also deletes its generations, which story items
+      // reference — both caches still hold rows that no longer exist.
+      queryClient.invalidateQueries({ queryKey: ['history'] });
+      queryClient.invalidateQueries({ queryKey: ['stories'] });
     },
   });
 }
@@ -125,7 +132,7 @@ export function useExportProfile() {
 
       // Get profile name for filename
       const profile = await apiClient.getProfile(profileId);
-      const safeName = profile.name.replace(/[^a-z0-9]/gi, '-').toLowerCase();
+      const safeName = toFileNameSlug(profile.name, 50);
       const filename = `profile-${safeName}.voicebox.zip`;
 
       await platform.filesystem.saveFile(filename, blob, [

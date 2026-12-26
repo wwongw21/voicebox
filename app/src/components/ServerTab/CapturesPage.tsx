@@ -1,5 +1,17 @@
-import { Check, ChevronDown, FolderOpen, Info, Keyboard, Laptop, Lock, Volume2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  FolderOpen,
+  Info,
+  Keyboard,
+  Laptop,
+  Lock,
+  Mic,
+  RefreshCw,
+  Square,
+  Volume2,
+} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AccessibilityNotice } from '@/components/AccessibilityGate/AccessibilityGate';
 import { InputMonitoringNotice } from '@/components/InputMonitoringGate/InputMonitoringGate';
@@ -15,6 +27,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
 import {
   Select,
   SelectContent,
@@ -25,13 +38,16 @@ import {
 import { Toggle } from '@/components/ui/toggle';
 import { useToast } from '@/components/ui/use-toast';
 import { useDictationReadiness } from '@/lib/hooks/useDictationReadiness';
+import { dubLanguageName } from '@/lib/hooks/useDub';
 import { useCaptureSettings } from '@/lib/hooks/useSettings';
 import { useProfiles } from '@/lib/hooks/useProfiles';
 import { usePlatform } from '@/platform/PlatformContext';
 import { useServerStore } from '@/stores/serverStore';
+import { useUIStore } from '@/stores/uiStore';
 import { cn } from '@/lib/utils/cn';
 import { defaultChordKeys, displayLabelForKey, modifierSideHint } from '@/lib/utils/keyCodes';
-import type { Qwen3ModelSize, VoiceProfileResponse, WhisperModelSize } from '@/lib/api/types';
+import type { Qwen3ModelSize, SttModel, VoiceProfileResponse } from '@/lib/api/types';
+import { PARAKEET_MODEL, sttSupportsLanguage, TRANSCRIPTION_LANGUAGE_CODES } from '@/lib/constants/stt';
 import { SettingRow, SettingSection } from './SettingRow';
 
 function ChordPreview({ keys }: { keys: string[] }) {
@@ -120,8 +136,19 @@ function HotkeyPillPreview({ enabled }: { enabled: boolean }) {
   );
 }
 
+/**
+ * Every language a capture can be transcribed in (the voice-profile
+ * languages plus Parakeet's), named in the UI language and sorted.
+ */
+function transcriptionLanguageOptions(locale: string): { code: string; label: string }[] {
+  return TRANSCRIPTION_LANGUAGE_CODES.map((code) => {
+    const name = dubLanguageName(code, locale);
+    return { code, label: name.charAt(0).toLocaleUpperCase(locale) + name.slice(1) };
+  }).sort((a, b) => a.label.localeCompare(b.label, locale));
+}
+
 export function CapturesPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const platform = usePlatform();
   const serverUrl = useServerStore((state) => state.serverUrl);
   const { settings, update } = useCaptureSettings();
@@ -140,10 +167,60 @@ export function CapturesPage() {
   const hotkeyEnabled = settings?.hotkey_enabled ?? false;
   const pushToTalkKeys = settings?.chord_push_to_talk_keys ?? defaultChordKeys('push');
   const toggleToTalkKeys = settings?.chord_toggle_to_talk_keys ?? defaultChordKeys('toggle');
+  const customLlmEndpointSaved = settings?.custom_llm_endpoint ?? '';
+  const customLlmModelSaved = settings?.custom_llm_model ?? '';
+  // The server no longer returns the API key value; it reports whether one
+  // is stored via ``custom_llm_api_key_configured``. Anything sitting in
+  // React state below is a freshly-typed key that hasn't been sent yet.
+  const customLlmApiKeyConfigured = Boolean(settings?.custom_llm_api_key_configured);
+  const customLlmActive = Boolean(customLlmEndpointSaved && customLlmModelSaved);
 
   const [chordEditor, setChordEditor] = useState<'push' | 'toggle' | null>(null);
   const [opening, setOpening] = useState(false);
   const [capturesPath, setCapturesPath] = useState<string | null>(null);
+  // Drafts persist to the server on blur so we don't fire a PUT + optimistic
+  // re-render on every keystroke while the user types out a URL or token.
+  const [customLlmEndpointDraft, setCustomLlmEndpointDraft] = useState(customLlmEndpointSaved);
+  const [customLlmModelDraft, setCustomLlmModelDraft] = useState(customLlmModelSaved);
+  // Write-only field: the input is blank on load even when a key is stored,
+  // and clears itself after a successful save so the raw value never lingers
+  // in React state where a browser cache or dev-tools inspection could grab it.
+  const [customLlmApiKeyDraft, setCustomLlmApiKeyDraft] = useState('');
+
+  useEffect(() => {
+    setCustomLlmEndpointDraft(customLlmEndpointSaved);
+  }, [customLlmEndpointSaved]);
+  useEffect(() => {
+    setCustomLlmModelDraft(customLlmModelSaved);
+  }, [customLlmModelSaved]);
+
+  const commitCustomLlmEndpoint = useCallback(() => {
+    const next = customLlmEndpointDraft.trim();
+    if (next !== customLlmEndpointSaved) {
+      update({ custom_llm_endpoint: next || null });
+    }
+  }, [customLlmEndpointDraft, customLlmEndpointSaved, update]);
+  const commitCustomLlmModel = useCallback(() => {
+    const next = customLlmModelDraft.trim();
+    if (next !== customLlmModelSaved) {
+      update({ custom_llm_model: next || null });
+    }
+  }, [customLlmModelDraft, customLlmModelSaved, update]);
+  const commitCustomLlmApiKey = useCallback(() => {
+    const trimmed = customLlmApiKeyDraft.trim();
+    if (!trimmed) return;
+    // Send the trimmed value — surrounding whitespace in a bearer token
+    // makes the remote reject it with 401, which surfaces as a confusing
+    // "auth failed" toast when the raw pasted key is fine. Then wipe the
+    // draft so nothing else in the tree can read it back; the server flag
+    // flips to `configured=true` on the next settings query.
+    update({ custom_llm_api_key: trimmed });
+    setCustomLlmApiKeyDraft('');
+  }, [customLlmApiKeyDraft, update]);
+  const clearCustomLlmApiKey = useCallback(() => {
+    setCustomLlmApiKeyDraft('');
+    update({ custom_llm_api_key: null });
+  }, [update]);
 
   useEffect(() => {
     fetch(`${serverUrl}/health/filesystem`)
@@ -161,7 +238,7 @@ export function CapturesPage() {
     if (!capturesPath) return;
     setOpening(true);
     try {
-      await platform.filesystem.openPath(capturesPath);
+      await platform.filesystem.openAppFolder('captures');
     } catch (e) {
       console.error('Failed to open captures folder:', e);
     } finally {
@@ -306,6 +383,8 @@ export function CapturesPage() {
           />
           <AccessibilityNotice />
         </div>
+
+        <MicrophoneInputSetting />
       </SettingSection>
 
       <SettingSection
@@ -318,7 +397,7 @@ export function CapturesPage() {
           action={
             <Select
               value={sttModel}
-              onValueChange={(v) => update({ stt_model: v as WhisperModelSize })}
+              onValueChange={(v) => update({ stt_model: v as SttModel })}
             >
               <SelectTrigger className="w-[300px]">
                 <SelectValue />
@@ -339,6 +418,16 @@ export function CapturesPage() {
                 <SelectItem value="turbo">
                   {t('settings.captures.transcription.model.turbo', { tail: t('settings.captures.transcription.model.tail.nearBest') })}
                 </SelectItem>
+                <SelectItem
+                  value={PARAKEET_MODEL}
+                  disabled={!sttSupportsLanguage(PARAKEET_MODEL, language)}
+                >
+                  {t('settings.captures.transcription.model.parakeet', {
+                    tail: sttSupportsLanguage(PARAKEET_MODEL, language)
+                      ? t('settings.captures.transcription.model.tail.european')
+                      : t('settings.captures.transcription.model.tail.notThisLanguage'),
+                  })}
+                </SelectItem>
               </SelectContent>
             </Select>
           }
@@ -354,13 +443,16 @@ export function CapturesPage() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="auto">{t('settings.captures.transcription.language.auto')}</SelectItem>
-                <SelectItem value="en">{t('settings.captures.transcription.language.en')}</SelectItem>
-                <SelectItem value="es">{t('settings.captures.transcription.language.es')}</SelectItem>
-                <SelectItem value="fr">{t('settings.captures.transcription.language.fr')}</SelectItem>
-                <SelectItem value="de">{t('settings.captures.transcription.language.de')}</SelectItem>
-                <SelectItem value="ja">{t('settings.captures.transcription.language.ja')}</SelectItem>
-                <SelectItem value="zh">{t('settings.captures.transcription.language.zh')}</SelectItem>
-                <SelectItem value="hi">{t('settings.captures.transcription.language.hi')}</SelectItem>
+                {transcriptionLanguageOptions(i18n.language).map(({ code, label }) => {
+                  const supported = sttSupportsLanguage(sttModel, code);
+                  return (
+                    <SelectItem key={code} value={code} disabled={!supported}>
+                      {supported
+                        ? label
+                        : t('settings.captures.transcription.language.whisperOnly', { language: label })}
+                    </SelectItem>
+                  );
+                })}
               </SelectContent>
             </Select>
           }
@@ -453,6 +545,87 @@ export function CapturesPage() {
             />
           }
         />
+
+        <SettingRow
+          title={t('settings.captures.refinement.customEndpoint.title')}
+          description={t('settings.captures.refinement.customEndpoint.description')}
+        >
+          <div className="space-y-2 max-w-lg">
+            <label htmlFor="customLlmEndpoint" className="block text-xs font-medium text-muted-foreground">
+              {t('settings.captures.refinement.customEndpoint.endpointLabel')}
+            </label>
+            <Input
+              id="customLlmEndpoint"
+              type="url"
+              placeholder={t('settings.captures.refinement.customEndpoint.endpointPlaceholder')}
+              value={customLlmEndpointDraft}
+              onChange={(e) => setCustomLlmEndpointDraft(e.target.value)}
+              onBlur={commitCustomLlmEndpoint}
+              autoComplete="off"
+              spellCheck={false}
+              aria-label={t('settings.captures.refinement.customEndpoint.endpointLabel')}
+            />
+            <label htmlFor="customLlmModel" className="block text-xs font-medium text-muted-foreground pt-1">
+              {t('settings.captures.refinement.customEndpoint.modelLabel')}
+            </label>
+            <Input
+              id="customLlmModel"
+              type="text"
+              placeholder={t('settings.captures.refinement.customEndpoint.modelPlaceholder')}
+              value={customLlmModelDraft}
+              onChange={(e) => setCustomLlmModelDraft(e.target.value)}
+              onBlur={commitCustomLlmModel}
+              disabled={!customLlmEndpointDraft}
+              autoComplete="off"
+              spellCheck={false}
+              aria-label={t('settings.captures.refinement.customEndpoint.modelLabel')}
+            />
+            <label htmlFor="customLlmApiKey" className="block text-xs font-medium text-muted-foreground pt-1">
+              {t('settings.captures.refinement.customEndpoint.apiKeyLabel')}
+              {customLlmApiKeyConfigured ? (
+                <span className="ml-2 text-[10px] uppercase tracking-wide text-emerald-600">
+                  {t('settings.captures.refinement.customEndpoint.apiKeyConfigured')}
+                </span>
+              ) : null}
+            </label>
+            <div className="flex gap-2">
+              <Input
+                id="customLlmApiKey"
+                type="password"
+                placeholder={
+                  customLlmApiKeyConfigured
+                    ? t('settings.captures.refinement.customEndpoint.apiKeyPlaceholderReplace')
+                    : t('settings.captures.refinement.customEndpoint.apiKeyPlaceholder')
+                }
+                value={customLlmApiKeyDraft}
+                onChange={(e) => setCustomLlmApiKeyDraft(e.target.value)}
+                onBlur={commitCustomLlmApiKey}
+                disabled={!customLlmEndpointDraft}
+                autoComplete="new-password"
+                spellCheck={false}
+                aria-label={t('settings.captures.refinement.customEndpoint.apiKeyLabel')}
+                className="flex-1"
+              />
+              {customLlmApiKeyConfigured && (
+                <button
+                  type="button"
+                  onClick={clearCustomLlmApiKey}
+                  className="text-xs text-muted-foreground hover:text-destructive px-2 py-1 border border-border rounded-md"
+                  aria-label={t('settings.captures.refinement.customEndpoint.apiKeyClear')}
+                >
+                  {t('settings.captures.refinement.customEndpoint.apiKeyClear')}
+                </button>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {customLlmActive
+                ? t('settings.captures.refinement.customEndpoint.statusRemote', {
+                    endpoint: customLlmEndpointSaved,
+                  })
+                : t('settings.captures.refinement.customEndpoint.statusBuiltin')}
+            </p>
+          </div>
+        </SettingRow>
       </SettingSection>
 
       <SettingSection
@@ -549,8 +722,14 @@ export function CapturesPage() {
             <li className="flex gap-2.5">
               <Lock className="h-4 w-4 shrink-0 mt-0.5 text-accent" />
               <span className="leading-relaxed">
-                <span className="text-foreground font-medium">{t('settings.captures.sidebar.local.title')}</span>{' '}
-                {t('settings.captures.sidebar.local.body')}
+                <span className="text-foreground font-medium">
+                  {customLlmActive
+                    ? t('settings.captures.sidebar.remote.title')
+                    : t('settings.captures.sidebar.local.title')}
+                </span>{' '}
+                {customLlmActive
+                  ? t('settings.captures.sidebar.remote.body', { endpoint: customLlmEndpointSaved })
+                  : t('settings.captures.sidebar.local.body')}
               </span>
             </li>
             <li className="flex gap-2.5">
@@ -602,5 +781,255 @@ export function CapturesPage() {
         )}
       </aside>
     </div>
+  );
+}
+
+function MicrophoneInputSetting() {
+  const { t } = useTranslation();
+  const platform = usePlatform();
+  const isTauriRuntime =
+    platform.metadata.isTauri &&
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+  const selectedMicDeviceId = useUIStore((s) => s.selectedMicDeviceId);
+  const setSelectedMicDeviceId = useUIStore((s) => s.setSelectedMicDeviceId);
+  const [devices, setDevices] = useState<Array<{ deviceId: string; label: string }>>([]);
+  const [isTesting, setIsTesting] = useState(false);
+  const [level, setLevel] = useState(0);
+  const [testError, setTestError] = useState<string | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const ctxRef = useRef<AudioContext | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const pollRef = useRef<number | null>(null);
+  const nativeSessionRef = useRef<number | null>(null);
+  const unmountedRef = useRef(false);
+  const startingRef = useRef(false);
+
+  const loadDevices = useCallback(async () => {
+    if (isTauriRuntime) {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const list =
+          await invoke<Array<{ id: string; name: string; is_default: boolean }>>(
+            'list_mic_devices',
+          );
+        setDevices(list.map((d) => ({ deviceId: d.id, label: d.name })));
+      } catch {
+        // Ignore enumeration errors
+      }
+      return;
+    }
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      setDevices(
+        all
+          .filter((d) => d.kind === 'audioinput' && d.deviceId)
+          .map((d) => ({ deviceId: d.deviceId, label: d.label })),
+      );
+    } catch {
+      // Ignore enumeration errors before permission is granted
+    }
+  }, [isTauriRuntime]);
+
+  const stopTest = useCallback(() => {
+    if (pollRef.current !== null) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+      if (isTauriRuntime) {
+        import('@tauri-apps/api/core')
+          .then(({ invoke }) => {
+            const sessionId = nativeSessionRef.current;
+            nativeSessionRef.current = null;
+            if (sessionId !== null) return invoke('stop_mic_capture', { sessionId }).catch(() => {});
+          })
+          .catch(() => {});
+      }
+    }
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (ctxRef.current) {
+      ctxRef.current.close().catch(() => {});
+      ctxRef.current = null;
+    }
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) track.stop();
+      streamRef.current = null;
+    }
+    setIsTesting(false);
+    setLevel(0);
+  }, [isTauriRuntime]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    loadDevices();
+    navigator.mediaDevices?.addEventListener?.('devicechange', loadDevices);
+    return () => {
+      unmountedRef.current = true;
+      navigator.mediaDevices?.removeEventListener?.('devicechange', loadDevices);
+      stopTest();
+    };
+  }, [loadDevices, stopTest]);
+
+  const startTest = async () => {
+    if (startingRef.current || nativeSessionRef.current !== null || streamRef.current) return;
+    startingRef.current = true;
+    try {
+      await runStartTest();
+    } finally {
+      startingRef.current = false;
+    }
+  };
+
+  const runStartTest = async () => {
+    setTestError(null);
+    if (isTauriRuntime) {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const sessionId = await invoke<number>('start_mic_capture', {
+          deviceName: selectedMicDeviceId,
+        });
+        if (unmountedRef.current) {
+          await invoke('stop_mic_capture', { sessionId }).catch(() => {});
+          return;
+        }
+        nativeSessionRef.current = sessionId;
+        setIsTesting(true);
+        pollRef.current = window.setInterval(() => {
+          invoke<number>('get_mic_level')
+            .then((lvl) => setLevel(Math.min(100, Math.round(lvl))))
+            .catch(() => {});
+        }, 80);
+      } catch (err) {
+        stopTest();
+        setTestError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setTestError(t('settings.captures.dictation.microphone.unavailable'));
+      return;
+    }
+    try {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: selectedMicDeviceId ? { deviceId: { exact: selectedMicDeviceId } } : true,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      streamRef.current = stream;
+      await loadDevices();
+
+      const ctx = new AudioContext();
+      ctxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+
+      setIsTesting(true);
+      const tick = () => {
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / data.length);
+        setLevel(Math.min(100, Math.round(rms * 260)));
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      tick();
+    } catch (err) {
+      stopTest();
+      setTestError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <SettingRow
+      title={t('settings.captures.dictation.microphone.title')}
+      description={t('settings.captures.dictation.microphone.description')}
+    >
+      <div className="space-y-2.5 pt-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            value={selectedMicDeviceId || '_default'}
+            onValueChange={(v) => {
+              if (isTesting) stopTest();
+              setSelectedMicDeviceId(v === '_default' ? null : v);
+            }}
+          >
+            <SelectTrigger className="w-[260px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="_default">
+                {t('settings.captures.dictation.microphone.systemDefault')}
+              </SelectItem>
+              {devices
+                .filter((d) => d.deviceId)
+                .map((d, idx) => (
+                  <SelectItem key={d.deviceId} value={d.deviceId}>
+                    {d.label ||
+                      `${t('settings.captures.dictation.microphone.unnamedDevice')} ${idx + 1}`}
+                  </SelectItem>
+                ))}
+            </SelectContent>
+          </Select>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={loadDevices}
+            title={t('settings.captures.dictation.microphone.refresh')}
+          >
+            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+            {t('settings.captures.dictation.microphone.refresh')}
+          </Button>
+
+          <Button
+            type="button"
+            variant={isTesting ? 'destructive' : 'secondary'}
+            size="sm"
+            onClick={isTesting ? stopTest : startTest}
+          >
+            {isTesting ? (
+              <>
+                <Square className="h-3.5 w-3.5 mr-1.5" />
+                {t('settings.captures.dictation.microphone.stopTest')}
+              </>
+            ) : (
+              <>
+                <Mic className="h-3.5 w-3.5 mr-1.5" />
+                {t('settings.captures.dictation.microphone.test')}
+              </>
+            )}
+          </Button>
+        </div>
+
+        {isTesting && (
+          <div className="space-y-1">
+            <div className="h-2 w-full max-w-[360px] rounded-full bg-muted overflow-hidden">
+              <div
+                className="h-full bg-emerald-500 transition-all duration-75"
+                style={{ width: `${level}%` }}
+              />
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {t('settings.captures.dictation.microphone.listening')}
+            </p>
+          </div>
+        )}
+
+        {testError && <p className="text-xs text-destructive">{testError}</p>}
+      </div>
+    </SettingRow>
   );
 }

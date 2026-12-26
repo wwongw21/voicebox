@@ -1,10 +1,15 @@
 """
 Package the PyInstaller --onedir CUDA build into two archives.
 
-Takes the PyInstaller --onedir output directory and splits it into:
-  1. voicebox-server-cuda.tar.gz  — server core (exe + non-NVIDIA deps)
-  2. cuda-libs-cu128.tar.gz       — NVIDIA runtime libraries only
-  3. cuda-libs.json                — version manifest for the CUDA libs
+Takes the PyInstaller --onedir output directory and splits it into
+(names carry a platform token, e.g. linux-x86_64, via --platform):
+  1. voicebox-server-cuda-{platform}.tar.gz  — server core (exe + non-NVIDIA deps)
+  2. cuda-libs-{platform}-{version}.tar.gz   — NVIDIA runtime libraries only
+  3. cuda-libs.json                          — version manifest for the CUDA libs
+
+An archive larger than RELEASE_PART_BYTES (1900 MiB) is replaced by
+<archive>.part001, .part002, ... because GitHub rejects release assets of
+2 GiB or more. Its .sha256 still covers the whole archive.
 
 Usage:
     python scripts/package_cuda.py backend/dist/voicebox-server-cuda/
@@ -42,6 +47,12 @@ NVIDIA_DLL_PREFIXES = (
     "caffe2_nvrtc",
 )
 
+# NVIDIA libraries that ship in the server core rather than the libs archive.
+# libnvrtc-builtins was missing from cuda-libs cu128-v1 on Linux (#1377); in the
+# core, which every app update downloads, it reaches installs that already
+# have those libs without bumping CUDA_LIBS_VERSION and a 2.8 GB redownload.
+NVIDIA_LIB_PREFIXES_IN_CORE = ("libnvrtc-builtins",)
+
 # Files to keep in the server core even if they match NVIDIA prefixes.
 # These are small Python modules or stubs, not the large runtime DLLs.
 NVIDIA_KEEP_IN_CORE = {
@@ -62,6 +73,8 @@ def is_nvidia_file(rel_path: str) -> bool:
     # Never split out Python source files or small stubs
     if rel_lower in NVIDIA_KEEP_IN_CORE:
         return False
+    if rel_lower.rsplit("/", 1)[-1].startswith(NVIDIA_LIB_PREFIXES_IN_CORE):
+        return False
 
     # Files under nvidia/ subdirectory tree (older torch layout)
     if rel_lower.startswith("nvidia/") or "/nvidia/" in rel_lower:
@@ -73,14 +86,20 @@ def is_nvidia_file(rel_path: str) -> bool:
             if part == "nvidia":
                 return True
 
-    # NVIDIA DLLs anywhere in the tree (e.g. _internal/torch/lib/cublas64_12.dll)
-    name = rel_lower.rsplit("/", 1)[-1]
-    if name.endswith(".dll") or name.endswith(".so"):
-        name_no_ext = name.rsplit(".", 1)[0]
-        for prefix in NVIDIA_DLL_PREFIXES:
-            if name_no_ext.startswith(prefix):
-                return True
+    # NVIDIA shared objects anywhere (e.g. _internal/torch/lib/cublas64_12.dll).
+    return matches_lib_prefix(rel_lower.rsplit("/", 1)[-1], NVIDIA_DLL_PREFIXES)
 
+
+def matches_lib_prefix(name: str, prefixes: tuple) -> bool:
+    """Whether a shared-library file name matches one of the GPU lib prefixes.
+
+    Handles Windows (cublas64_12.dll) and Linux (libcublas.so, libcublas.so.12)
+    naming — a leading "lib" and a version suffix the simple ".dll"/".so" split
+    would otherwise miss. Shared with package_rocm.py.
+    """
+    if name.endswith(".dll") or ".so" in name:
+        stem = name.split(".dll", 1)[0].split(".so", 1)[0].removeprefix("lib")
+        return stem.startswith(prefixes)
     return False
 
 
@@ -96,11 +115,48 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# GitHub rejects release assets of 2 GiB or more. Archives above this size are
+# published as numbered parts that the app joins back together before
+# checking the whole archive's .sha256 (backend/utils/release_assets.py).
+RELEASE_PART_BYTES = 1900 * 1024**2
+
+
+def split_for_release(archive: Path, part_bytes: int = RELEASE_PART_BYTES) -> list[Path]:
+    """Split ``archive`` into ``<name>.part001``, ``.part002``, ... when it is too
+    large for a GitHub release asset, removing the whole file. Returns the
+    files to upload in place of ``archive``."""
+    if archive.stat().st_size <= part_bytes:
+        return [archive]
+    parts = []
+    with open(archive, "rb") as src:
+        while True:
+            data = src.read(part_bytes)
+            if not data:
+                break
+            part = archive.with_name(f"{archive.name}.part{len(parts) + 1:03d}")
+            part.write_bytes(data)
+            parts.append(part)
+    archive.unlink()
+    print(f"  Split {archive.name} into {len(parts)} parts for upload")
+    return parts
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# GPL-3.0 text, notices and source offer ship inside every backend archive.
+LEGAL_FILES = [
+    ("legal/GPL-3.0.txt", "legal/GPL-3.0.txt"),
+    ("legal/SOURCE_OFFER.md", "legal/SOURCE_OFFER.md"),
+    ("THIRD_PARTY_NOTICES.md", "legal/THIRD_PARTY_NOTICES.md"),
+]
+
+
 def package(
     onedir_path: Path,
     output_dir: Path,
     cuda_libs_version: str,
     torch_compat: str,
+    plat: str,
 ):
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -140,27 +196,31 @@ def package(
     # Create server core archive
     # Files are stored relative to the archive root (no parent directory prefix)
     # so extracting to backends/cuda/ puts everything at the right level.
-    server_archive = output_dir / "voicebox-server-cuda.tar.gz"
+    server_name = f"voicebox-server-cuda-{plat}.tar.gz"
+    server_archive = output_dir / server_name
     print(f"\nCreating server core archive: {server_archive.name}")
     with tarfile.open(server_archive, "w:gz") as tar:
         for rel_str, full_path in core_files:
             tar.add(full_path, arcname=rel_str)
+        for src, arc in LEGAL_FILES:
+            tar.add(REPO_ROOT / src, arcname=arc)
     server_sha = sha256_file(server_archive)
-    (output_dir / "voicebox-server-cuda.tar.gz.sha256").write_text(
-        f"{server_sha}  voicebox-server-cuda.tar.gz\n"
+    (output_dir / f"{server_name}.sha256").write_text(
+        f"{server_sha}  {server_name}\n"
     )
     print(f"  Size: {server_archive.stat().st_size / (1024**2):.1f} MB")
     print(f"  SHA-256: {server_sha[:16]}...")
 
     # Create CUDA libs archive
-    cuda_libs_archive = output_dir / f"cuda-libs-{cuda_libs_version}.tar.gz"
+    cuda_libs_name = f"cuda-libs-{plat}-{cuda_libs_version}.tar.gz"
+    cuda_libs_archive = output_dir / cuda_libs_name
     print(f"\nCreating CUDA libs archive: {cuda_libs_archive.name}")
     with tarfile.open(cuda_libs_archive, "w:gz") as tar:
         for rel_str, full_path in nvidia_files:
             tar.add(full_path, arcname=rel_str)
     cuda_sha = sha256_file(cuda_libs_archive)
-    (output_dir / f"cuda-libs-{cuda_libs_version}.tar.gz.sha256").write_text(
-        f"{cuda_sha}  cuda-libs-{cuda_libs_version}.tar.gz\n"
+    (output_dir / f"{cuda_libs_name}.sha256").write_text(
+        f"{cuda_sha}  {cuda_libs_name}\n"
     )
     print(f"  Size: {cuda_libs_archive.stat().st_size / (1024**2):.1f} MB")
     print(f"  SHA-256: {cuda_sha[:16]}...")
@@ -168,6 +228,7 @@ def package(
     # Write cuda-libs.json manifest
     manifest = {
         "version": cuda_libs_version,
+        "platform": plat,
         "torch_compat": torch_compat,
         "archive": cuda_libs_archive.name,
         "sha256": cuda_sha,
@@ -188,6 +249,9 @@ def package(
     print(
         f"CUDA libs:    {cuda_libs_archive.stat().st_size / (1024**2):.1f} MB (cached until CUDA toolkit bump)"
     )
+
+    split_for_release(server_archive)
+    split_for_release(cuda_libs_archive)
 
 
 def main():
@@ -217,6 +281,13 @@ def main():
         default=">=2.7.0,<2.11.0",
         help="Torch version compatibility range (default: >=2.6.0,<2.11.0)",
     )
+    parser.add_argument(
+        "--platform",
+        type=str,
+        required=True,
+        help="Platform token for asset names, e.g. linux-x86_64. Explicit so a "
+        "cross-platform CI runner can never mislabel an asset.",
+    )
     args = parser.parse_args()
 
     if not args.input.is_dir():
@@ -225,7 +296,7 @@ def main():
         sys.exit(1)
 
     output_dir = args.output or args.input.parent
-    package(args.input, output_dir, args.cuda_libs_version, args.torch_compat)
+    package(args.input, output_dir, args.cuda_libs_version, args.torch_compat, args.platform)
 
 
 if __name__ == "__main__":

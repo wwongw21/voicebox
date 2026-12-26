@@ -4,14 +4,20 @@ import json as _json
 import logging
 import shutil
 import uuid
-from datetime import datetime
-from pathlib import Path
+from datetime import UTC, datetime
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .. import config
-from ..database import Generation as DBGeneration, ProfileSample as DBProfileSample, VoiceProfile as DBVoiceProfile
+from ..database import (
+    CaptureSettings as DBCaptureSettings,
+    Generation as DBGeneration,
+    MCPClientBinding as DBMCPClientBinding,
+    ProfileChannelMapping as DBProfileChannelMapping,
+    ProfileSample as DBProfileSample,
+    VoiceProfile as DBVoiceProfile,
+)
 from ..models import (
     EffectConfig,
     ProfileSampleResponse,
@@ -21,10 +27,16 @@ from ..models import (
 from ..utils.audio import save_audio, validate_and_load_reference_audio
 from ..utils.cache import _get_cache_dir, clear_profile_cache
 from ..utils.images import process_avatar, validate_image
+from . import history
 
 logger = logging.getLogger(__name__)
 
-CLONING_ENGINES = {"qwen", "luxtts", "chatterbox", "chatterbox_turbo", "tada"}
+CLONING_ENGINES = {"qwen", "luxtts", "chatterbox", "chatterbox_turbo", "tada", "omnivoice", "zonos3"}
+
+# Engines that synthesise a voice from a natural-language description
+# (voice_type "designed") rather than from samples or a preset id.
+DEFAULT_DESIGN_ENGINE = "qwen_voice_design"
+DESIGN_ENGINES = {DEFAULT_DESIGN_ENGINE}
 
 
 def _profile_to_response(
@@ -54,6 +66,7 @@ def _profile_to_response(
         preset_voice_id=getattr(profile, "preset_voice_id", None),
         design_prompt=getattr(profile, "design_prompt", None),
         default_engine=getattr(profile, "default_engine", None),
+        default_model_size=getattr(profile, "default_model_size", None),
         personality=getattr(profile, "personality", None),
         generation_count=generation_count,
         sample_count=sample_count,
@@ -100,6 +113,8 @@ def _validate_profile_fields(
             return "Designed profiles require a design_prompt"
         if preset_engine or preset_voice_id:
             return "Designed profiles cannot set preset_engine or preset_voice_id"
+        if default_engine and default_engine not in DESIGN_ENGINES:
+            return f"Designed profiles cannot use default engine '{default_engine}'"
         return None
 
     if preset_engine or preset_voice_id:
@@ -111,7 +126,71 @@ def _validate_profile_fields(
     return None
 
 
+def _default_engine_switched_off_error(default_engine: str | None) -> str | None:
+    """Checked only when a request sets the default: an edit that keeps a saved one still saves."""
+    if default_engine and not _engine_enabled(default_engine):
+        return f"Engine '{default_engine}' is experimental and not switched on"
+    return None
+
+
+def model_size_valid_for_engine(engine: str, model_size: str) -> bool:
+    """Whether *engine* ships a TTS variant named *model_size*."""
+    from ..backends import get_tts_model_configs
+
+    return any(c.engine == engine and c.model_size == model_size for c in get_tts_model_configs())
+
+
+def _resolve_default_model_size(
+    engine: str | None,
+    requested: str | None,
+    *,
+    current: str | None = None,
+    omitted: bool = True,
+) -> str | None:
+    """Pick the size a profile keeps alongside its default engine.
+
+    An explicit size that the engine doesn't ship is refused. A size carried
+    over from a previous engine (*current*) is dropped instead, so switching
+    the engine without resending the size never leaves e.g. ``qwen`` + ``3B``.
+    """
+    if not engine:
+        return None
+    if requested:
+        if not model_size_valid_for_engine(engine, requested):
+            raise ValueError(f"Model size '{requested}' is not available for engine '{engine}'")
+        return requested
+    if requested is None and omitted and current and model_size_valid_for_engine(engine, current):
+        return current
+    return None
+
+
+def _engine_enabled(engine: str) -> bool:
+    from ..backends import is_tts_engine_enabled
+
+    return is_tts_engine_enabled(engine)
+
+
+def default_engine_for_profile(profile) -> str:
+    """The engine a request without an explicit one should use for this profile."""
+    stored = getattr(profile, "default_engine", None) or getattr(profile, "preset_engine", None)
+    # A default saved while an experimental engine was switched on falls back
+    # once it is off; only an explicit request for it is refused.
+    if stored and _engine_enabled(stored):
+        return stored
+    # Designed profiles created before the design engine existed carry no
+    # default_engine; "qwen" would be rejected by validate_profile_engine.
+    if getattr(profile, "voice_type", None) == "designed":
+        return DEFAULT_DESIGN_ENGINE
+    return "qwen"
+
+
 def validate_profile_engine(profile, engine: str) -> None:
+    from ..backends import engine_unavailable_reason
+
+    unavailable = engine_unavailable_reason(engine)
+    if unavailable:
+        raise ValueError(unavailable)
+
     voice_type = getattr(profile, "voice_type", None) or "cloned"
 
     if voice_type == "preset":
@@ -129,6 +208,8 @@ def validate_profile_engine(profile, engine: str) -> None:
         design_prompt = getattr(profile, "design_prompt", None)
         if not design_prompt or not design_prompt.strip():
             raise ValueError(f"Designed profile {profile.id} is missing design_prompt")
+        if engine not in DESIGN_ENGINES:
+            raise ValueError(f"Engine '{engine}' does not support designed voice profiles")
         return
 
     if engine not in CLONING_ENGINES:
@@ -156,11 +237,15 @@ async def create_profile(
     if existing_profile:
         raise ValueError(f"A profile with the name '{data.name}' already exists. Please choose a different name.")
 
-    # Auto-set default_engine for preset profiles
+    # Auto-set default_engine for preset and designed profiles
     default_engine = data.default_engine
     voice_type = data.voice_type or "cloned"
     if voice_type == "preset" and data.preset_engine and not default_engine:
         default_engine = data.preset_engine
+    elif voice_type == "designed" and not default_engine:
+        # Pick the design engine so the profile is usable straight after
+        # creation without the client having to know the engine name.
+        default_engine = DEFAULT_DESIGN_ENGINE
 
     validation_error = _validate_profile_fields(
         voice_type=voice_type,
@@ -168,9 +253,11 @@ async def create_profile(
         preset_voice_id=data.preset_voice_id,
         design_prompt=data.design_prompt,
         default_engine=default_engine,
-    )
+    ) or _default_engine_switched_off_error(default_engine)
     if validation_error:
         raise ValueError(validation_error)
+
+    default_model_size = _resolve_default_model_size(default_engine, data.default_model_size)
 
     db_profile = DBVoiceProfile(
         id=str(uuid.uuid4()),
@@ -182,9 +269,10 @@ async def create_profile(
         preset_voice_id=data.preset_voice_id,
         design_prompt=data.design_prompt,
         default_engine=default_engine,
+        default_model_size=default_model_size,
         personality=data.personality,
-        created_at=datetime.utcnow(),
-        updated_at=datetime.utcnow(),
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
     )
 
     db.add(db_profile)
@@ -244,7 +332,7 @@ async def add_profile_sample(
 
     db.add(db_sample)
 
-    profile.updated_at = datetime.utcnow()
+    profile.updated_at = datetime.now(UTC)
 
     db.commit()
     db.refresh(db_sample)
@@ -326,7 +414,12 @@ async def list_profiles(db: Session) -> list[VoiceProfileResponse]:
     Returns:
         List of profiles
     """
-    profiles = db.query(DBVoiceProfile).order_by(DBVoiceProfile.created_at.desc()).all()
+    profiles = (
+        db.query(DBVoiceProfile)
+        .filter(DBVoiceProfile.dub_project_id.is_(None))
+        .order_by(DBVoiceProfile.created_at.desc())
+        .all()
+    )
 
     if not profiles:
         return []
@@ -384,8 +477,16 @@ async def update_profile(
     voice_type = getattr(profile, "voice_type", None) or "cloned"
     preset_engine = getattr(profile, "preset_engine", None)
     preset_voice_id = getattr(profile, "preset_voice_id", None)
-    design_prompt = getattr(profile, "design_prompt", None)
+    design_prompt = (
+        data.design_prompt
+        if "design_prompt" in data.model_fields_set
+        else getattr(profile, "design_prompt", None)
+    )
     default_engine = data.default_engine if data.default_engine is not None else getattr(profile, "default_engine", None)
+    # Designed profiles created before the design engine existed could carry
+    # any default_engine; coerce rather than make the profile uneditable.
+    if voice_type == "designed" and default_engine not in DESIGN_ENGINES:
+        default_engine = DEFAULT_DESIGN_ENGINE
 
     validation_error = _validate_profile_fields(
         voice_type=voice_type,
@@ -394,8 +495,23 @@ async def update_profile(
         design_prompt=design_prompt,
         default_engine=default_engine,
     )
+    if not validation_error and default_engine != getattr(profile, "default_engine", None):
+        validation_error = _default_engine_switched_off_error(default_engine)
     if validation_error:
         raise ValueError(validation_error)
+
+    if voice_type == "designed":
+        next_engine = default_engine
+    elif data.default_engine is not None:
+        next_engine = data.default_engine or None  # empty string → NULL
+    else:
+        next_engine = getattr(profile, "default_engine", None)
+    next_model_size = _resolve_default_model_size(
+        next_engine,
+        data.default_model_size,
+        current=getattr(profile, "default_model_size", None),
+        omitted="default_model_size" not in data.model_fields_set,
+    )
 
     profile.name = data.name
     profile.description = data.description
@@ -403,7 +519,11 @@ async def update_profile(
     profile.personality = data.personality
     if data.default_engine is not None:
         profile.default_engine = data.default_engine or None  # empty string → NULL
-    profile.updated_at = datetime.utcnow()
+    if voice_type == "designed":
+        profile.design_prompt = design_prompt
+        profile.default_engine = default_engine
+    profile.default_model_size = next_model_size
+    profile.updated_at = datetime.now(UTC)
 
     db.commit()
     db.refresh(profile)
@@ -429,7 +549,23 @@ async def delete_profile(
     if not profile:
         return False
 
+    # Generations carry a non-null FK to the profile and the history query
+    # inner-joins profiles, so anything left behind here becomes a row the UI
+    # can never show and a .wav in data/generations the user can never reclaim.
+    deleted_generations = await history.delete_generations_by_profile(profile_id, db, commit=False)
+    if deleted_generations:
+        logger.info("Deleted %d generations belonging to profile %s", deleted_generations, profile_id)
+
     db.query(DBProfileSample).filter_by(profile_id=profile_id).delete()
+    db.query(DBProfileChannelMapping).filter_by(profile_id=profile_id).delete()
+
+    # Nullable pointers at the profile — resolve_profile() already tolerates a
+    # dangling id, but leaving one behind makes the UI show an empty selection
+    # that the user can't clear.
+    db.query(DBMCPClientBinding).filter_by(profile_id=profile_id).update({"profile_id": None})
+    db.query(DBCaptureSettings).filter_by(default_playback_voice_id=profile_id).update(
+        {"default_playback_voice_id": None}
+    )
 
     db.delete(profile)
     db.commit()
@@ -524,7 +660,7 @@ async def create_voice_prompt_for_profile(
 
     For cloned profiles: combines all audio samples into a voice prompt.
     For preset profiles: returns the engine-specific preset voice reference.
-    For designed profiles: returns the text design prompt (future).
+    For designed profiles: returns the text design prompt.
 
     Args:
         profile_id: Profile ID
@@ -558,7 +694,7 @@ async def create_voice_prompt_for_profile(
             "preset_voice_id": profile.preset_voice_id,
         }
 
-    # ── Designed profiles: return text description (future) ──
+    # ── Designed profiles: return text description ──
     if voice_type == "designed":
         if not profile.design_prompt or not profile.design_prompt.strip():
             raise ValueError(f"Designed profile {profile_id} is missing design_prompt")
@@ -672,7 +808,7 @@ async def upload_avatar(
     process_avatar(image_path, str(output_path))
 
     profile.avatar_path = config.to_storage_path(output_path)
-    profile.updated_at = datetime.utcnow()
+    profile.updated_at = datetime.now(UTC)
 
     db.commit()
     db.refresh(profile)
@@ -703,7 +839,7 @@ async def delete_avatar(
         avatar_path.unlink()
 
     profile.avatar_path = None
-    profile.updated_at = datetime.utcnow()
+    profile.updated_at = datetime.now(UTC)
 
     db.commit()
 

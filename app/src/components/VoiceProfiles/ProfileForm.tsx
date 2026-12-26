@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useQuery } from '@tanstack/react-query';
-import { Edit2, Mic, Monitor, Music, Upload, X } from 'lucide-react';
+import { Edit2, Mic, Monitor, Music, Sparkles, Upload, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
@@ -37,6 +37,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useToast } from '@/components/ui/use-toast';
 import { apiClient } from '@/lib/api/client';
 import type { EffectConfig, PresetVoice, VoiceType } from '@/lib/api/types';
+import { ttsModelName } from '@/lib/constants/engines';
 import { LANGUAGE_CODES, LANGUAGE_OPTIONS, type LanguageCode } from '@/lib/constants/languages';
 import { useAudioPlayer } from '@/lib/hooks/useAudioPlayer';
 import { useAudioRecording } from '@/lib/hooks/useAudioRecording';
@@ -51,7 +52,14 @@ import {
 } from '@/lib/hooks/useProfiles';
 import { useSystemAudioCapture } from '@/lib/hooks/useSystemAudioCapture';
 import { useTranscription } from '@/lib/hooks/useTranscription';
-import { convertToWav, formatAudioDuration, getAudioDuration } from '@/lib/utils/audio';
+import { useUnavailableEngines } from '@/lib/hooks/useUnavailableEngines';
+import { convertToWav, getAudioDuration } from '@/lib/utils/audio';
+import {
+  formatClipSeconds,
+  isReferenceAudioTooLong,
+  MAX_REFERENCE_AUDIO_SECONDS,
+  REFERENCE_AUDIO_RECORDING_LIMIT_SECONDS,
+} from '@/lib/utils/referenceAudio';
 import { usePlatform } from '@/platform/PlatformContext';
 import { useServerStore } from '@/stores/serverStore';
 import { type ProfileFormDraft, useUIStore } from '@/stores/uiStore';
@@ -59,18 +67,43 @@ import { AudioSampleRecording } from './AudioSampleRecording';
 import { AudioSampleSystem } from './AudioSampleSystem';
 import { AudioSampleUpload } from './AudioSampleUpload';
 import { SampleList } from './SampleList';
+import { DesignDetailsSummary, DesignStartingPointChips } from './VoiceDesignStarters';
 
-const MAX_AUDIO_DURATION_SECONDS = 30;
-const PRESET_ONLY_ENGINES = new Set(['kokoro', 'qwen_custom_voice']);
+const MAX_DESIGN_PROMPT_LENGTH = 500;
+/** Engines that can't be a default for a sample-based (cloned) profile. */
+const PRESET_ONLY_ENGINES = new Set(['kokoro', 'qwen_custom_voice', 'qwen_voice_design']);
+/** The engine a designed profile is created against. */
+const DESIGN_ENGINE = 'qwen_voice_design';
 const DEFAULT_ENGINE_OPTIONS = [
   { value: 'qwen', label: 'Qwen3-TTS' },
   { value: 'qwen_custom_voice', label: 'Qwen CustomVoice' },
+  { value: 'qwen_voice_design', label: 'Qwen VoiceDesign' },
   { value: 'luxtts', label: 'LuxTTS' },
   { value: 'chatterbox', label: 'Chatterbox' },
   { value: 'chatterbox_turbo', label: 'Chatterbox Turbo' },
   { value: 'tada', label: 'TADA' },
   { value: 'kokoro', label: 'Kokoro 82M' },
+  { value: 'omnivoice', label: 'OmniVoice (non-commercial)' },
 ] as const;
+
+/**
+ * Size variants a profile can pin per engine. Model names come from
+ * ttsModelName so the download status matches /models/status exactly.
+ */
+const ENGINE_MODEL_VARIANTS: Record<string, ReadonlyArray<{ value: string; label: string }>> = {
+  qwen: [
+    { value: '0.6B', label: 'Qwen TTS 0.6B' },
+    { value: '1.7B', label: 'Qwen TTS 1.7B' },
+  ],
+  qwen_custom_voice: [
+    { value: '0.6B', label: 'Qwen CustomVoice 0.6B' },
+    { value: '1.7B', label: 'Qwen CustomVoice 1.7B' },
+  ],
+  tada: [
+    { value: '1B', label: 'TADA 1B' },
+    { value: '3B', label: 'TADA 3B' },
+  ],
+};
 
 function makeProfileSchema(t: (key: string) => string) {
   const baseProfileSchema = z.object({
@@ -130,7 +163,7 @@ function base64ToFile(base64: string, fileName: string, fileType: string): File 
 }
 
 export function ProfileForm() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const platform = usePlatform();
   const open = useUIStore((state) => state.profileDialogOpen);
   const setOpen = useUIStore((state) => state.setProfileDialogOpen);
@@ -147,7 +180,8 @@ export function ProfileForm() {
   const deleteAvatar = useDeleteAvatar();
   const transcribe = useTranscription();
   const { toast } = useToast();
-  const [voiceSource, setVoiceSource] = useState<'clone' | 'builtin'>('clone');
+  const [voiceSource, setVoiceSource] = useState<'clone' | 'builtin' | 'design'>('clone');
+  const [designPrompt, setDesignPrompt] = useState<string>('');
   const [sampleMode, setSampleMode] = useState<'upload' | 'record' | 'system'>('record');
   const [audioDuration, setAudioDuration] = useState<number | null>(null);
   const [isValidatingAudio, setIsValidatingAudio] = useState(false);
@@ -161,6 +195,21 @@ export function ProfileForm() {
   const [profileEffectsChain, setProfileEffectsChain] = useState<EffectConfig[]>([]);
   const [effectsDirty, setEffectsDirty] = useState(false);
   const [defaultEngine, setDefaultEngine] = useState<string>('');
+  const [defaultModelSize, setDefaultModelSize] = useState<string>('');
+
+  const { data: modelStatusData } = useQuery({
+    queryKey: ['modelStatus'],
+    queryFn: () => apiClient.getModelStatus(),
+    enabled: open,
+    staleTime: 10_000,
+  });
+
+  const activeVariants = defaultEngine ? ENGINE_MODEL_VARIANTS[defaultEngine] : undefined;
+  const modelDownloadedMap = new Map(
+    (modelStatusData?.models ?? []).map((m) => [m.model_name, m.downloaded]),
+  );
+  const isVariantDownloaded = (engine: string, size: string) =>
+    modelDownloadedMap.get(ttsModelName(engine, size));
 
   const form = useForm<ProfileFormValues>({
     resolver: zodResolver(makeProfileSchema(t)),
@@ -185,12 +234,12 @@ export function ProfileForm() {
       getAudioDuration(selectedFile as File & { recordedDuration?: number })
         .then((duration) => {
           setAudioDuration(duration);
-          if (duration > MAX_AUDIO_DURATION_SECONDS) {
+          if (isReferenceAudioTooLong(duration)) {
             form.setError('sampleFile', {
               type: 'manual',
               message: t('profileForm.validation.audioTooLong', {
-                duration: formatAudioDuration(duration),
-                max: formatAudioDuration(MAX_AUDIO_DURATION_SECONDS),
+                duration: formatClipSeconds(duration, i18n.language),
+                max: formatClipSeconds(MAX_REFERENCE_AUDIO_SECONDS, i18n.language),
               }),
             });
           } else {
@@ -220,7 +269,7 @@ export function ProfileForm() {
       setAudioDuration(null);
       form.clearErrors('sampleFile');
     }
-  }, [selectedFile, form, t]);
+  }, [selectedFile, form, t, i18n.language]);
 
   const {
     isRecording,
@@ -230,7 +279,7 @@ export function ProfileForm() {
     stopRecording,
     cancelRecording,
   } = useAudioRecording({
-    maxDurationSeconds: 29,
+    maxDurationSeconds: REFERENCE_AUDIO_RECORDING_LIMIT_SECONDS,
     onRecordingComplete: (blob, recordedDuration) => {
       const file = new File([blob], `recording-${Date.now()}.webm`, {
         type: blob.type || 'audio/webm',
@@ -256,7 +305,7 @@ export function ProfileForm() {
     stopRecording: stopSystemRecording,
     cancelRecording: cancelSystemRecording,
   } = useSystemAudioCapture({
-    maxDurationSeconds: 29,
+    maxDurationSeconds: REFERENCE_AUDIO_RECORDING_LIMIT_SECONDS,
     onRecordingComplete: (blob, recordedDuration) => {
       const file = new File([blob], `system-audio-${Date.now()}.wav`, {
         type: blob.type || 'audio/wav',
@@ -288,10 +337,11 @@ export function ProfileForm() {
   const presetVoices = presetVoicesData?.voices ?? [];
   const isSampleBasedProfile = isCreating
     ? voiceSource === 'clone'
-    : editingProfile?.voice_type !== 'preset';
+    : editingProfile?.voice_type !== 'preset' && editingProfile?.voice_type !== 'designed';
   const availableDefaultEngines = DEFAULT_ENGINE_OPTIONS.filter(
     (option) => !isSampleBasedProfile || !PRESET_ONLY_ENGINES.has(option.value),
   );
+  const unavailableEngines = useUnavailableEngines();
 
   // Show recording errors
   useEffect(() => {
@@ -342,6 +392,8 @@ export function ProfileForm() {
       setProfileEffectsChain(editingProfile.effects_chain ?? []);
       setEffectsDirty(false);
       setDefaultEngine(editingProfile.default_engine ?? '');
+      setDefaultModelSize(editingProfile.default_model_size ?? '');
+      setDesignPrompt(editingProfile.design_prompt ?? '');
     } else if (profileFormDraft && open) {
       // Restore from draft when opening in create mode
       form.reset({
@@ -354,6 +406,12 @@ export function ProfileForm() {
         avatarFile: undefined,
       });
       setSampleMode(profileFormDraft.sampleMode);
+      // Reopen in the mode the draft was written in, otherwise a designed
+      // draft comes back as a clone with its description dropped.
+      setVoiceSource(profileFormDraft.voiceSource ?? 'clone');
+      setDesignPrompt(profileFormDraft.designPrompt ?? '');
+      setDefaultEngine(profileFormDraft.defaultEngine ?? '');
+      setDefaultModelSize(profileFormDraft.defaultModelSize ?? '');
       // Restore the file if we have it saved
       if (
         profileFormDraft.sampleFileData &&
@@ -380,8 +438,22 @@ export function ProfileForm() {
       });
       setSampleMode('record');
       setAvatarPreview(null);
+      setDesignPrompt('');
+      if (!profileFormDraft) {
+        setDefaultEngine('');
+        setDefaultModelSize('');
+      }
     }
   }, [editingProfile, profileFormDraft, open, form]);
+
+  // The command palette opens this dialog straight into describe-a-voice.
+  const initialSource = useUIStore((state) => state.profileFormInitialSource);
+  const setInitialSource = useUIStore((state) => state.setProfileFormInitialSource);
+  useEffect(() => {
+    if (!open || !initialSource) return;
+    if (!editingProfileId) setVoiceSource(initialSource);
+    setInitialSource(null);
+  }, [open, initialSource, editingProfileId, setInitialSource]);
 
   useEffect(() => {
     if (
@@ -491,6 +563,17 @@ export function ProfileForm() {
   async function onSubmit(data: ProfileFormValues) {
     try {
       if (editingProfileId) {
+        const isDesigned = editingProfile?.voice_type === 'designed';
+        const trimmedDesign = designPrompt.trim();
+        if (isDesigned && !trimmedDesign) {
+          toast({
+            title: t('profileForm.toast.noDesignPrompt'),
+            description: t('profileForm.toast.noDesignPromptDescription'),
+            variant: 'destructive',
+          });
+          return;
+        }
+
         // Editing: update profile
         await updateProfile.mutateAsync({
           profileId: editingProfileId,
@@ -498,8 +581,10 @@ export function ProfileForm() {
             name: data.name,
             description: data.description,
             language: data.language,
-            default_engine: defaultEngine || undefined,
+            default_engine: defaultEngine || '',
+            default_model_size: defaultEngine && activeVariants ? defaultModelSize || '' : '',
             personality: data.personality?.trim() ? data.personality.trim() : undefined,
+            ...(isDesigned && { design_prompt: trimmedDesign }),
           },
         });
 
@@ -591,6 +676,51 @@ export function ProfileForm() {
           title: t('profileForm.toast.profileCreated'),
           description: t('profileForm.toast.profileCreatedBuiltin', { name: data.name }),
         });
+      } else if (voiceSource === 'design') {
+        // Creating a designed profile from a written voice description
+        const trimmedDesign = designPrompt.trim();
+        if (!trimmedDesign) {
+          toast({
+            title: t('profileForm.toast.noDesignPrompt'),
+            description: t('profileForm.toast.noDesignPromptDescription'),
+            variant: 'destructive',
+          });
+          return;
+        }
+
+        const profile = await createProfile.mutateAsync({
+          name: data.name,
+          description: data.description,
+          language: data.language,
+          voice_type: 'designed' as VoiceType,
+          design_prompt: trimmedDesign,
+          default_engine: DESIGN_ENGINE,
+          personality: data.personality?.trim() ? data.personality.trim() : undefined,
+        });
+
+        // Handle avatar upload if provided
+        if (data.avatarFile) {
+          try {
+            await uploadAvatar.mutateAsync({
+              profileId: profile.id,
+              file: data.avatarFile,
+            });
+          } catch (avatarError) {
+            toast({
+              title: t('profileForm.toast.avatarUploadFailed'),
+              description:
+                avatarError instanceof Error
+                  ? avatarError.message
+                  : t('profileForm.toast.avatarUploadFailedFallback'),
+              variant: 'destructive',
+            });
+          }
+        }
+
+        toast({
+          title: t('profileForm.toast.profileCreated'),
+          description: t('profileForm.toast.profileCreatedDesigned', { name: data.name }),
+        });
       } else {
         // Creating cloned profile: require sample file and reference text
         const sampleFile = form.getValues('sampleFile');
@@ -624,19 +754,19 @@ export function ProfileForm() {
 
         try {
           const duration = await getAudioDuration(sampleFile);
-          if (duration > MAX_AUDIO_DURATION_SECONDS) {
+          if (isReferenceAudioTooLong(duration)) {
             form.setError('sampleFile', {
               type: 'manual',
               message: t('profileForm.validation.audioTooLong', {
-                duration: formatAudioDuration(duration),
-                max: formatAudioDuration(MAX_AUDIO_DURATION_SECONDS),
+                duration: formatClipSeconds(duration, i18n.language),
+                max: formatClipSeconds(MAX_REFERENCE_AUDIO_SECONDS, i18n.language),
               }),
             });
             toast({
               title: t('profileForm.toast.invalidAudio'),
               description: t('profileForm.toast.invalidAudioDescription', {
-                duration: formatAudioDuration(duration),
-                max: formatAudioDuration(MAX_AUDIO_DURATION_SECONDS),
+                duration: formatClipSeconds(duration, i18n.language),
+                max: formatClipSeconds(MAX_REFERENCE_AUDIO_SECONDS, i18n.language),
               }),
               variant: 'destructive',
             });
@@ -662,6 +792,8 @@ export function ProfileForm() {
           description: data.description,
           language: data.language,
           default_engine: defaultEngine || undefined,
+          default_model_size:
+            defaultEngine && activeVariants && defaultModelSize ? defaultModelSize : undefined,
           personality: data.personality?.trim() ? data.personality.trim() : undefined,
         });
 
@@ -742,6 +874,9 @@ export function ProfileForm() {
       // Clear draft and reset form on success
       setProfileFormDraft(null);
       form.reset();
+      setDesignPrompt('');
+      setDefaultEngine('');
+      setDefaultModelSize('');
       setEditingProfileId(null);
       setOpen(false);
     } catch (error) {
@@ -758,7 +893,11 @@ export function ProfileForm() {
       // Save draft when closing the create modal
       const values = form.getValues();
       const hasContent =
-        values.name || values.description || values.referenceText || values.sampleFile;
+        values.name ||
+        values.description ||
+        values.referenceText ||
+        values.sampleFile ||
+        designPrompt.trim();
 
       if (hasContent) {
         const draft: ProfileFormDraft = {
@@ -768,6 +907,10 @@ export function ProfileForm() {
           personality: values.personality || '',
           referenceText: values.referenceText || '',
           sampleMode,
+          voiceSource,
+          designPrompt,
+          defaultEngine,
+          defaultModelSize,
         };
 
         // Save file as base64 if present
@@ -834,6 +977,7 @@ export function ProfileForm() {
                       avatarFile: undefined,
                     });
                     setSampleMode('record');
+                    setDesignPrompt('');
                   }}
                 >
                   <X className="h-3 w-3 mr-1" />
@@ -877,10 +1021,52 @@ export function ProfileForm() {
                             <Music className="h-3.5 w-3.5" />
                             {t('profileForm.source.builtin')}
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => setVoiceSource('design')}
+                            className={`inline-flex items-center gap-2 px-3 py-1.5 text-sm rounded-md transition-colors ${
+                              voiceSource === 'design'
+                                ? 'bg-accent text-accent-foreground shadow-sm'
+                                : 'text-muted-foreground hover:text-foreground'
+                            }`}
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            {t('profileForm.source.design')}
+                          </button>
                         </div>
                       </div>
 
-                      {voiceSource === 'builtin' ? (
+                      {voiceSource === 'design' ? (
+                        <div className="space-y-4">
+                          <FormDescription>{t('profileForm.design.hint')}</FormDescription>
+
+                          <DesignStartingPointChips prompt={designPrompt} onPick={setDesignPrompt} />
+
+                          <FormItem>
+                            <FormLabel>{t('profileForm.fields.designPrompt')}</FormLabel>
+                            <FormControl>
+                              <Textarea
+                                value={designPrompt}
+                                onChange={(e) => setDesignPrompt(e.target.value)}
+                                placeholder={t('profileForm.design.placeholder')}
+                                maxLength={MAX_DESIGN_PROMPT_LENGTH}
+                                rows={6}
+                                className="resize-none"
+                              />
+                            </FormControl>
+                            <div className="flex justify-between">
+                              <p className="text-xs text-muted-foreground">
+                                {t('profileForm.design.engineNote')}
+                              </p>
+                              <p className="text-xs text-muted-foreground tabular-nums">
+                                {designPrompt.length}/{MAX_DESIGN_PROMPT_LENGTH}
+                              </p>
+                            </div>
+                          </FormItem>
+
+                          <DesignDetailsSummary prompt={designPrompt} />
+                        </div>
+                      ) : voiceSource === 'builtin' ? (
                         <div className="space-y-4">
                           <FormDescription>{t('profileForm.builtin.hint')}</FormDescription>
 
@@ -988,7 +1174,7 @@ export function ProfileForm() {
                                     isTranscribing={transcribe.isPending}
                                     isDisabled={
                                       audioDuration !== null &&
-                                      audioDuration > MAX_AUDIO_DURATION_SECONDS
+                                      isReferenceAudioTooLong(audioDuration)
                                     }
                                     fieldName={name}
                                   />
@@ -1099,6 +1285,32 @@ export function ProfileForm() {
                         </div>
                         <p className="text-xs text-muted-foreground">
                           {t('profileForm.builtin.note')}
+                        </p>
+                      </div>
+                    ) : editingProfile.voice_type === 'designed' ? (
+                      <div className="space-y-4 pt-4">
+                        <div className="rounded-lg border border-border p-4 space-y-3">
+                          <div className="text-sm font-medium text-muted-foreground">
+                            {t('profileForm.design.badge')}
+                          </div>
+                          <Textarea
+                            value={designPrompt}
+                            onChange={(e) => setDesignPrompt(e.target.value)}
+                            placeholder={t('profileForm.design.placeholder')}
+                            maxLength={MAX_DESIGN_PROMPT_LENGTH}
+                            rows={6}
+                            className="resize-none"
+                          />
+                          <p className="text-xs text-muted-foreground tabular-nums text-right">
+                            {designPrompt.length}/{MAX_DESIGN_PROMPT_LENGTH}
+                          </p>
+                          <DesignDetailsSummary prompt={designPrompt} />
+                          <Badge variant="secondary" className="text-xs">
+                            {editingProfile.default_engine}
+                          </Badge>
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          {t('profileForm.design.note')}
                         </p>
                       </div>
                     ) : (
@@ -1245,10 +1457,23 @@ export function ProfileForm() {
                     <Select
                       value={defaultEngine || '_none'}
                       onValueChange={(v) => {
-                        setDefaultEngine(v === '_none' ? '' : v);
+                        const nextEngine = v === '_none' ? '' : v;
+                        setDefaultEngine(nextEngine);
+                        const variants = nextEngine ? ENGINE_MODEL_VARIANTS[nextEngine] : undefined;
+                        if (!variants) {
+                          setDefaultModelSize('');
+                        } else {
+                          const downloaded = variants.find((opt) =>
+                            isVariantDownloaded(nextEngine, opt.value),
+                          );
+                          setDefaultModelSize(downloaded?.value ?? '');
+                        }
                       }}
                       disabled={
-                        voiceSource === 'builtin' || editingProfile?.voice_type === 'preset'
+                        voiceSource === 'builtin' ||
+                        voiceSource === 'design' ||
+                        editingProfile?.voice_type === 'preset' ||
+                        editingProfile?.voice_type === 'designed'
                       }
                     >
                       <FormControl>
@@ -1260,17 +1485,76 @@ export function ProfileForm() {
                         <SelectItem value="_none">
                           {t('profileForm.fields.noPreference')}
                         </SelectItem>
-                        {availableDefaultEngines.map((option) => (
-                          <SelectItem key={option.value} value={option.value}>
-                            {option.label}
-                          </SelectItem>
-                        ))}
+                        {availableDefaultEngines.map((option) => {
+                          const unavailableReason = unavailableEngines.get(option.value);
+                          return (
+                            <SelectItem
+                              key={option.value}
+                              value={option.value}
+                              disabled={unavailableReason !== undefined}
+                            >
+                              {option.label}
+                              {unavailableReason && (
+                                <span className="block text-xs text-muted-foreground">
+                                  {unavailableReason}
+                                </span>
+                              )}
+                            </SelectItem>
+                          );
+                        })}
                       </SelectContent>
                     </Select>
                     <p className="text-xs text-muted-foreground">
                       {t('profileForm.fields.defaultEngineHint')}
                     </p>
                   </FormItem>
+
+                  {activeVariants && (
+                    <FormItem>
+                      <FormLabel>{t('profileForm.fields.defaultModelSize')}</FormLabel>
+                      <Select
+                        value={defaultModelSize || '_none'}
+                        onValueChange={(v) => {
+                          setDefaultModelSize(v === '_none' ? '' : v);
+                        }}
+                        disabled={
+                          voiceSource === 'builtin' ||
+                          voiceSource === 'design' ||
+                          editingProfile?.voice_type === 'preset' ||
+                          editingProfile?.voice_type === 'designed'
+                        }
+                      >
+                        <FormControl>
+                          <SelectTrigger>
+                            <SelectValue placeholder={t('profileForm.fields.noPreference')} />
+                          </SelectTrigger>
+                        </FormControl>
+                        <SelectContent>
+                          <SelectItem value="_none">
+                            {t('profileForm.fields.noPreference')}
+                          </SelectItem>
+                          {activeVariants.map((variant) => {
+                            const isDownloaded = isVariantDownloaded(defaultEngine, variant.value);
+                            const statusLabel =
+                              isDownloaded === undefined
+                                ? ''
+                                : isDownloaded
+                                  ? ` (${t('profileForm.fields.modelDownloaded')})`
+                                  : ` (${t('profileForm.fields.modelNotDownloaded')})`;
+                            return (
+                              <SelectItem key={variant.value} value={variant.value}>
+                                {variant.label}
+                                {statusLabel}
+                              </SelectItem>
+                            );
+                          })}
+                        </SelectContent>
+                      </Select>
+                      <p className="text-xs text-muted-foreground">
+                        {t('profileForm.fields.defaultModelSizeHint')}
+                      </p>
+                    </FormItem>
+                  )}
 
                   {editingProfileId && (
                     <div className="space-y-2">

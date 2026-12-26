@@ -125,7 +125,7 @@ def test_model_size_default_matches_the_resolved_engine(engine, requested_size, 
         model_size=requested_size,
     )
 
-    assert generations._resolve_generation_model_size(request, engine) == expected_size
+    assert generations._resolve_generation_model_size(request, _profile(), engine) == expected_size
 
 
 def test_model_size_rejects_variant_incompatible_with_engine():
@@ -136,7 +136,7 @@ def test_model_size_rejects_variant_incompatible_with_engine():
     )
 
     with pytest.raises(HTTPException) as error:
-        generations._resolve_generation_model_size(request, "tada")
+        generations._resolve_generation_model_size(request, _profile(), "tada")
 
     assert error.value.status_code == 400
 

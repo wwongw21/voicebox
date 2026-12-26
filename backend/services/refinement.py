@@ -11,6 +11,7 @@ of appending one helper below and wiring one toggle on the frontend.
 import re
 from dataclasses import dataclass
 
+from ..backends import load_llm_model
 from . import llm as llm_service
 
 
@@ -277,13 +278,14 @@ async def refine_transcript(
         produced the refinement.
     """
     backend = llm_service.get_llm_model()
-    resolved_size = model_size or backend.model_size
+    resolved_size = llm_service.resolve_model_size(backend, model_size)
 
     # Pre-process before the LLM sees the text — the model shouldn't have
     # to reason about obvious STT garbage (see ``collapse_repetitive_artifacts``).
     cleaned_input = collapse_repetitive_artifacts(transcript)
 
     system_prompt = build_refinement_prompt(flags)
+    await load_llm_model(backend, resolved_size)
     text = await backend.generate(
         prompt=cleaned_input,
         system=system_prompt,

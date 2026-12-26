@@ -23,7 +23,9 @@ from typing import Optional
 
 from .. import __version__
 from ..config import get_data_dir
+from ..utils.platform_detect import SUPPORTED_GPU_ASSET_PLATFORMS, server_asset_platform
 from ..utils.progress import get_progress_manager
+from ..utils.release_assets import resolve_asset_parts
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +33,11 @@ GITHUB_RELEASES_URL = "https://github.com/jamiepine/voicebox/releases/download"
 
 PROGRESS_KEY = "cuda-backend"
 
-CUDA_DOWNLOAD_UNSUPPORTED_REASON = "Downloadable CUDA backend releases are currently only published for Windows."
+CUDA_DOWNLOAD_UNSUPPORTED_REASON = (
+    "Downloadable CUDA backend releases are only published for "
+    + " and ".join(SUPPORTED_GPU_ASSET_PLATFORMS)
+    + "."
+)
 
 # The current expected CUDA libs version.  Bump this when we change the
 # CUDA toolkit version or torch's CUDA dependency changes (e.g. cu126 -> cu128).
@@ -67,7 +73,7 @@ def get_cuda_exe_name() -> str:
 
 def is_cuda_download_supported() -> bool:
     """Return whether this platform has a matching CUDA release asset."""
-    return sys.platform == "win32"
+    return server_asset_platform() in SUPPORTED_GPU_ASSET_PLATFORMS
 
 
 def get_cuda_download_unsupported_reason() -> str | None:
@@ -103,7 +109,8 @@ def get_installed_cuda_libs_version() -> Optional[str]:
     if not manifest_path.exists():
         return None
     try:
-        data = json.loads(manifest_path.read_text())
+        # utf-8-sig strips a leading BOM that would otherwise make json.loads fail.
+        data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
         return data.get("version")
     except Exception as e:
         logger.warning(f"Could not read cuda-libs.json: {e}")
@@ -172,7 +179,7 @@ async def _download_and_extract_archive(
 
     Args:
         client: httpx.AsyncClient
-        url: URL of the .tar.gz archive
+        url: URL of the .tar.gz archive (or of its split parts' base name)
         sha256_url: URL of the .sha256 checksum file (optional)
         dest_dir: Directory to extract into
         label: Human-readable label for progress updates
@@ -198,22 +205,25 @@ async def _download_and_extract_archive(
         except Exception as e:
             raise RuntimeError(f"{label}: failed to fetch checksum from {sha256_url}") from e
 
-    # Stream download, verify, and extract — always clean up temp file
+    # Stream download (joining split parts in order), verify, and extract —
+    # always clean up temp file
     downloaded = 0
     try:
-        async with client.stream("GET", url) as response:
-            response.raise_for_status()
-            with open(temp_path, "wb") as f:
-                async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    progress.update_progress(
-                        PROGRESS_KEY,
-                        current=progress_offset + downloaded,
-                        total=total_size,
-                        filename=f"Downloading {label}",
-                        status="downloading",
-                    )
+        parts = await resolve_asset_parts(client, url)
+        with open(temp_path, "wb") as f:
+            for part, _ in parts:
+                async with client.stream("GET", part) as response:
+                    response.raise_for_status()
+                    async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        progress.update_progress(
+                            PROGRESS_KEY,
+                            current=progress_offset + downloaded,
+                            total=total_size,
+                            filename=f"Downloading {label}",
+                            status="downloading",
+                        )
 
         # Verify integrity
         if expected_sha:
@@ -312,8 +322,9 @@ async def _download_cuda_binary_locked(version: Optional[str] = None):
     )
 
     base_url = f"{GITHUB_RELEASES_URL}/{version}"
-    server_archive = "voicebox-server-cuda.tar.gz"
-    libs_archive = f"cuda-libs-{CUDA_LIBS_VERSION}.tar.gz"
+    plat = server_asset_platform()
+    server_archive = f"voicebox-server-cuda-{plat}.tar.gz"
+    libs_archive = f"cuda-libs-{plat}-{CUDA_LIBS_VERSION}.tar.gz"
 
     try:
         async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
@@ -321,14 +332,12 @@ async def _download_cuda_binary_locked(version: Optional[str] = None):
             total_size = 0
             if need_server:
                 try:
-                    head = await client.head(f"{base_url}/{server_archive}")
-                    total_size += int(head.headers.get("content-length", 0))
+                    total_size += sum(size for _, size in await resolve_asset_parts(client, f"{base_url}/{server_archive}"))
                 except Exception:
                     pass
             if need_libs:
                 try:
-                    head = await client.head(f"{base_url}/{libs_archive}")
-                    total_size += int(head.headers.get("content-length", 0))
+                    total_size += sum(size for _, size in await resolve_asset_parts(client, f"{base_url}/{libs_archive}"))
                 except Exception:
                     pass
 

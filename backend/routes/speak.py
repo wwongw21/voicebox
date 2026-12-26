@@ -1,4 +1,4 @@
-"""POST /speak — REST wrapper around voicebox.speak for non-MCP callers.
+"""POST /speak — REST wrapper around voicebox_speak for non-MCP callers.
 
 Shell scripts, ACP, A2A, or any agent that doesn't speak MCP can hit this
 endpoint to play text through a cloned voice. Uses the same profile
@@ -17,6 +17,7 @@ from .. import models
 from ..database import MCPClientBinding, get_db
 from ..mcp_server import events as mcp_events
 from ..mcp_server.resolve import resolve_profile
+from ..utils.speakable import to_speakable
 
 
 logger = logging.getLogger(__name__)
@@ -30,12 +31,19 @@ async def speak(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Speak text in a voice profile. Mirrors voicebox.speak (MCP).
+    """Speak text in a voice profile. Mirrors voicebox_speak (MCP).
 
     Response shape matches POST /generate — a ``GenerationResponse`` with
     ``status="generating"`` and an ``id`` the caller polls at
     ``GET /generate/{id}/status``.
     """
+    text = to_speakable(data.text)
+    if not text:
+        raise HTTPException(
+            status_code=400,
+            detail="Nothing left to speak after removing markdown formatting.",
+        )
+
     client_id = request.headers.get("X-Voicebox-Client-Id")
     profile = resolve_profile(data.profile, client_id, db)
     if profile is None:
@@ -74,12 +82,13 @@ async def speak(
     generation = await generate_speech(
         models.GenerationRequest(
             profile_id=profile.id,
-            text=data.text,
-            language=data.language or "en",
+            text=text,
+            language=data.language or profile.language or "en",
             engine=engine,
             personality=bool(personality_flag),
         ),
         db,
+        source="rest",
     )
 
     mcp_events.publish(

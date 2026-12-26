@@ -23,7 +23,9 @@ from pathlib import Path
 from typing import Optional
 
 from ..config import get_data_dir
+from ..utils.platform_detect import server_asset_platform
 from ..utils.progress import get_progress_manager
+from ..utils.release_assets import resolve_asset_parts
 from .. import __version__
 
 logger = logging.getLogger(__name__)
@@ -149,7 +151,7 @@ async def _download_and_extract_archive(
 
     Args:
         client: httpx.AsyncClient
-        url: URL of the .tar.gz archive
+        url: URL of the .tar.gz archive (or of its split parts' base name)
         sha256_url: URL of the .sha256 checksum file (optional)
         dest_dir: Directory to extract into
         label: Human-readable label for progress updates
@@ -175,22 +177,25 @@ async def _download_and_extract_archive(
         except Exception as e:
             raise RuntimeError(f"{label}: failed to fetch checksum from {sha256_url}") from e
 
-    # Stream download, verify, and extract — always clean up temp file
+    # Stream download (joining split parts in order), verify, and extract —
+    # always clean up temp file
     downloaded = 0
     try:
-        async with client.stream("GET", url) as response:
-            response.raise_for_status()
-            with open(temp_path, "wb") as f:
-                async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    progress.update_progress(
-                        PROGRESS_KEY,
-                        current=progress_offset + downloaded,
-                        total=total_size,
-                        filename=f"Downloading {label}",
-                        status="downloading",
-                    )
+        parts = await resolve_asset_parts(client, url)
+        with open(temp_path, "wb") as f:
+            for part, _ in parts:
+                async with client.stream("GET", part) as response:
+                    response.raise_for_status()
+                    async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        progress.update_progress(
+                            PROGRESS_KEY,
+                            current=progress_offset + downloaded,
+                            total=total_size,
+                            filename=f"Downloading {label}",
+                            status="downloading",
+                        )
 
         # Verify integrity
         if expected_sha:
@@ -287,8 +292,9 @@ async def _download_rocm_binary_locked(version: Optional[str] = None):
     # release tag; the libs content version is encoded in the filename only.
     server_base_url = f"{GITHUB_RELEASES_URL}/{version}"
     libs_base_url = server_base_url
-    server_archive = "voicebox-server-rocm.tar.gz"
-    libs_archive = f"rocm-libs-{ROCM_LIBS_VERSION}.tar.gz"
+    plat = server_asset_platform()
+    server_archive = f"voicebox-server-rocm-{plat}.tar.gz"
+    libs_archive = f"rocm-libs-{plat}-{ROCM_LIBS_VERSION}.tar.gz"
 
     # Always stage when any download is needed, then atomically rename over
     # rocm_dir on success. This prevents a failed mid-extraction from leaving
@@ -317,14 +323,12 @@ async def _download_rocm_binary_locked(version: Optional[str] = None):
             total_size = 0
             if need_server:
                 try:
-                    head = await client.head(f"{server_base_url}/{server_archive}")
-                    total_size += int(head.headers.get("content-length", 0))
+                    total_size += sum(size for _, size in await resolve_asset_parts(client, f"{server_base_url}/{server_archive}"))
                 except Exception:
                     pass
             if need_libs:
                 try:
-                    head = await client.head(f"{libs_base_url}/{libs_archive}")
-                    total_size += int(head.headers.get("content-length", 0))
+                    total_size += sum(size for _, size in await resolve_asset_parts(client, f"{libs_base_url}/{libs_archive}"))
                 except Exception:
                     pass
 

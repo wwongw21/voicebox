@@ -65,11 +65,19 @@ def to_storage_path(path: str | Path) -> str:
     resolved_path = Path(path).resolve()
 
     try:
-        return str(resolved_path.relative_to(_data_dir.resolve()))
+        return str(resolved_path.relative_to(_data_dir))
     except ValueError:
-        # Preserve external absolute references exactly. Their interpretation
-        # must not depend on which ancestor happens to be named "data".
+        pass
+
+    # Only rebase missing legacy paths. Existing external files must round-trip.
+    if resolved_path.exists():
         return str(resolved_path)
+
+    relative_to_any_data_dir = _path_relative_to_any_data_dir(resolved_path)
+    if relative_to_any_data_dir is not None:
+        return str(relative_to_any_data_dir)
+
+    return str(resolved_path)
 
 
 def resolve_storage_path(path: str | Path | None) -> Path | None:
@@ -191,3 +199,23 @@ def get_cloud_web_url() -> str:
 def get_cloud_api_url() -> str:
     """Base URL of the Voicebox Cloud API (bearer-authenticated sync/account)."""
     return os.environ.get("VOICEBOX_CLOUD_API_URL", "https://api.voicebox.sh").rstrip("/")
+
+
+# Cloud is off by default until the service is deployed. VOICEBOX_CLOUD_ENABLED=1
+# (or true/yes/on) turns on the /cloud routes and the Settings → General section;
+# the desktop sidecar inherits the launcher's environment, so the same variable
+# works for a shipped build without a rebuild. Read per request, not at import,
+# so a test or a long-lived process sees the current value.
+def is_cloud_enabled() -> bool:
+    """Whether Voicebox Cloud login/sync is enabled for this backend."""
+    return os.environ.get("VOICEBOX_CLOUD_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Engines still under evaluation stay out of the app, the API and the model
+# list unless VOICEBOX_EXPERIMENTAL_ENGINES names them (comma-separated, e.g.
+# "zonos3"). Like VOICEBOX_CLOUD_ENABLED it is read per call, and the desktop
+# sidecar inherits it from the launcher's environment.
+def experimental_engines() -> frozenset[str]:
+    """Experimental TTS engines switched on for this backend."""
+    raw = os.environ.get("VOICEBOX_EXPERIMENTAL_ENGINES", "")
+    return frozenset(name.strip().lower() for name in raw.split(",") if name.strip())
